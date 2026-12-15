@@ -214,9 +214,9 @@ python tools/quick_run.py --level 1 --variant nano
 python tools/quick_run.py --level 2 --variant nano
 ```
 
-脚本会从 `data/nano/pretrain/{train,valid}.txt` 取前若干行做小样本，产物落在  
-`data/smoke_splits/` 与 `checkpoints_smoke/`，**不污染正式数据与 checkpoint**。  
-缺少数据文件时会跳过该步并失败——所以要先执行上一节。  
+Level 1 和 2 从 `data/nano/pretrain/{train,valid}.txt` 取前若干行做小样本。
+每次运行在 `data/smoke_splits/` 与 `checkpoints_smoke/` 下创建独立临时子目录，退出时只清理本次子目录。
+缺少数据或采样内容为空时停止。训练、PPL 评估或生成任一步失败都会立即以非零状态退出，适用于自动化验收。
 三级阶梯的判定标准见 `tools/quick_run.py` 头部 docstring。
 
 > **注意**：该脚本默认用 `conda run -n dl2llm` 执行子命令；**该环境不存在时会自动回退**到  

@@ -14,12 +14,13 @@ GleamLM 快速训练 + 验证一体化脚本
 """
 
 import argparse
-import os
-import shutil
 import subprocess
+import sys
+from itertools import islice
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-TEST_DATA_DIR = "data/smoke_splits"
-TEST_CKPT_DIR = "checkpoints_smoke"
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def conda_env_usable(name):
@@ -40,52 +41,94 @@ def conda_env_usable(name):
     return r.returncode == 0
 
 
-def run(cmd, desc="", conda_env="dl2llm"):
-    if conda_env:
-        cmd = f"conda run -n {conda_env} {cmd}"
-    if desc:
-        print(f"\n{'=' * 60}")
-        print(f"  {desc}")
-        print(f"{'=' * 60}")
-    print(f"  $ {cmd}")
-    result = subprocess.run(
-        cmd, shell=True, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    )
-    if result.returncode != 0:
-        print(f"  [!] Command failed (exit code {result.returncode})")
-        return False
-    return True
+def run(cmd, desc, conda_env):
+    launcher = ["conda", "run", "-n", conda_env, "python"] if conda_env else [sys.executable]
+    command = launcher + cmd
+    print(f"\n>>> {desc}\n  $ {subprocess.list2cmdline(command)}", flush=True)
+    subprocess.run(command, cwd=ROOT, check=True)
 
 
-def prepare_small_data(n_train=2000, n_valid=500):
-    print("\n>>> 准备小数据集...")
-    os.makedirs(TEST_DATA_DIR, exist_ok=True)
-
+def prepare_small_data(data_dir, n_train, n_valid):
     for split, n in [("train", n_train), ("valid", n_valid)]:
-        src = f"data/nano/pretrain/{split}.txt"
-        dst = f"{TEST_DATA_DIR}/{split}.txt"
+        src = ROOT / "data/nano/pretrain" / f"{split}.txt"
+        with src.open(encoding="utf-8") as f:
+            lines = list(islice(f, n))
+        if not any(line.strip() for line in lines):
+            raise ValueError(f"{src} 前 {n} 行没有有效文本")
+        (data_dir / src.name).write_text("".join(lines), encoding="utf-8")
+        print(f"  {split}.txt: {len(lines)} 行")
 
-        if not os.path.exists(src):
-            print(f"  跳过: {src} 不存在")
-            continue
 
-        lines = []
-        with open(src, encoding="utf-8") as f:
-            for i, line in enumerate(f):
-                if i >= n:
-                    break
-                lines.append(line)
+def verify(ckpt_dir, data_dir, conda_env, max_batches=None, dataset="test"):
+    model = str(ckpt_dir / "final.pt")
+    cmd = [
+        "-m",
+        "tools.eval_runner",
+        "--model",
+        model,
+        "--data_dir",
+        str(data_dir),
+        "--dataset",
+        dataset,
+        "--benchmarks",
+        "ppl",
+        "--batch_size",
+        "4",
+    ]
+    if max_batches is not None:
+        cmd.extend(["--max_batches", str(max_batches)])
+    run(cmd, "PPL 评估", conda_env)
+    run(
+        ["-m", "gleamlm.inference.cli", "--model", model, "--prompt", "介绍一下你自己"],
+        "生成样例",
+        conda_env,
+    )
 
-        with open(dst, "w", encoding="utf-8") as f:
-            f.writelines(lines)
 
-        npy = f"{TEST_DATA_DIR}/{split}_ids.npy"
-        if os.path.exists(npy):
-            os.remove(npy)
+def execute(args):
+    ckpt_dir = ROOT / "checkpoints" / args.variant
+    data_dir = ROOT / "data" / args.variant / "pretrain"
+    if args.verify_only:
+        verify(ckpt_dir, data_dir, args.conda_env, max_batches=50)
+        return
 
-        print(f"  {split}.txt: {len(lines)} 行, {os.path.getsize(dst) / 1024:.0f} KB")
+    train = ["manual/pretrain.py", "--model", f"manual/configs/{args.variant}.yaml"]
+    if args.level == 3:
+        run(train, f"全量训练 ({args.variant})", args.conda_env)
+        verify(ckpt_dir, data_dir, args.conda_env)
+        return
 
-    print("  小数据集准备完成!")
+    # 每次只清理自己创建的子目录，保留已有数据和其他并发任务的产物。
+    data_root = ROOT / "data/smoke_splits"
+    ckpt_root = ROOT / "checkpoints_smoke"
+    data_root.mkdir(parents=True, exist_ok=True)
+    ckpt_root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=data_root) as data, TemporaryDirectory(dir=ckpt_root) as ckpt:
+        if args.level == 1:
+            prepare_small_data(Path(data), 2000, 500)
+            epochs, accumulate, max_batches = 2, 4, 30
+        else:
+            prepare_small_data(Path(data), 10000, 2000)
+            epochs, accumulate, max_batches = 5, 8, 100
+        train.extend(
+            [
+                "--data",
+                str(Path(data) / "train.txt"),
+                "--val_data",
+                str(Path(data) / "valid.txt"),
+                "--output_dir",
+                ckpt,
+                "--epochs",
+                str(epochs),
+                "--batch_size",
+                "8",
+                "--accumulate",
+                str(accumulate),
+                "--no-pbar",
+            ]
+        )
+        run(train, f"训练 {epochs} epochs", args.conda_env)
+        verify(Path(ckpt), Path(data), args.conda_env, max_batches, dataset="valid")
 
 
 def main():
@@ -118,128 +161,17 @@ def main():
         )
         args.conda_env = ""
 
-    v = args.variant
-    ckpt_dir = f"checkpoints/{v}"
-
-    # 验证已有模型
-    if args.verify_only:
-        print(f"\n>>> 验证已有模型: {ckpt_dir}/final.pt")
-        run(
-            f"python -m tools.eval_runner --model {ckpt_dir}/final.pt --data_dir data/{v}/pretrain --benchmarks ppl --max_batches 50 --batch_size 4",
-            "PPL 评估 (50 batches)",
-            conda_env=args.conda_env,
-        )
-        run(
-            f'python -m gleamlm.inference.cli --model {ckpt_dir}/final.pt --prompt "介绍一下你自己"',
-            "生成样例",
-            conda_env=args.conda_env,
-        )
-        return
-
-    # Level 1: 冒烟测试
-    if args.level == 1:
-        print("\n" + "=" * 60)
-        print("  Level 1: 冒烟测试 (验证代码能跑通)")
-        print("=" * 60)
-
-        prepare_small_data(n_train=2000, n_valid=500)
-
-        ok = run(
-            f"python manual/pretrain.py --model manual/configs/{v}.yaml "
-            f"--data {TEST_DATA_DIR}/train.txt --val_data {TEST_DATA_DIR}/valid.txt "
-            f"--output_dir ./{TEST_CKPT_DIR} "
-            f"--epochs 2 --batch_size 8 --accumulate 4 --no-pbar",
-            "训练 2 epochs (预计 ~30s)",
-            conda_env=args.conda_env,
-        )
-        if not ok:
-            print("\n[!] 训练失败")
-            return
-
-        run(
-            f"python -m tools.eval_runner --model {TEST_CKPT_DIR}/final.pt "
-            f"--data_dir {TEST_DATA_DIR} --dataset valid "
-            f"--benchmarks ppl --max_batches 30 --batch_size 4",
-            "PPL 评估",
-            conda_env=args.conda_env,
-        )
-        run(
-            f'python -m gleamlm.inference.cli --model {TEST_CKPT_DIR}/final.pt --prompt "介绍一下你自己"',
-            "生成样例",
-            conda_env=args.conda_env,
-        )
-
-        if os.path.exists(TEST_CKPT_DIR):
-            shutil.rmtree(TEST_CKPT_DIR)
-        if os.path.exists(TEST_DATA_DIR):
-            shutil.rmtree(TEST_DATA_DIR)
-
-        print("\n>>> Level 1 完成!")
-
-    elif args.level == 2:
-        print("\n" + "=" * 60)
-        print("  Level 2: 小规模训练 + 验证")
-        print("=" * 60)
-
-        prepare_small_data(n_train=10000, n_valid=2000)
-
-        ok = run(
-            f"python manual/pretrain.py --model manual/configs/{v}.yaml "
-            f"--data {TEST_DATA_DIR}/train.txt --val_data {TEST_DATA_DIR}/valid.txt "
-            f"--output_dir ./{TEST_CKPT_DIR} "
-            f"--epochs 5 --batch_size 8 --accumulate 8 --no-pbar",
-            "训练 5 epochs (预计 ~5min)",
-            conda_env=args.conda_env,
-        )
-        if not ok:
-            print("\n[!] 训练失败")
-            return
-
-        print("\n>>> 开始完整验证...")
-        run(
-            f"python -m tools.eval_runner --model {TEST_CKPT_DIR}/final.pt "
-            f"--data_dir {TEST_DATA_DIR} --dataset valid "
-            f"--benchmarks ppl --max_batches 100 --batch_size 4",
-            "PPL 评估 (100 batches)",
-            conda_env=args.conda_env,
-        )
-        run(
-            f'python -m gleamlm.inference.cli --model {TEST_CKPT_DIR}/final.pt --prompt "介绍一下你自己"',
-            "生成样例",
-            conda_env=args.conda_env,
-        )
-
-        if os.path.exists(TEST_CKPT_DIR):
-            shutil.rmtree(TEST_CKPT_DIR)
-        if os.path.exists(TEST_DATA_DIR):
-            shutil.rmtree(TEST_DATA_DIR)
-
-        print("\n>>> Level 2 完成!")
-
-    elif args.level == 3:
-        print("\n" + "=" * 60)
-        print("  Level 3: 全量正式训练")
-        print("=" * 60)
-
-        cmd = f"python manual/pretrain.py --model manual/configs/{v}.yaml"
-        ok = run(cmd, f"全量训练 ({v})", conda_env=args.conda_env)
-        if not ok:
-            print("\n[!] 训练异常退出")
-            return
-
-        print("\n>>> 训练完成，开始验证...")
-        run(
-            f"python -m tools.eval_runner --model {ckpt_dir}/final.pt --data_dir data/{v}/pretrain --benchmarks ppl --batch_size 4",
-            "完整 PPL 评估",
-            conda_env=args.conda_env,
-        )
-        run(
-            f'python -m gleamlm.inference.cli --model {ckpt_dir}/final.pt --prompt "介绍一下你自己"',
-            "生成样例",
-            conda_env=args.conda_env,
-        )
-        print("\n>>> Level 3 完成!")
+    try:
+        execute(args)
+    except subprocess.CalledProcessError as exc:
+        print(f"[!] 子命令失败，退出码 {exc.returncode}", file=sys.stderr)
+        return exc.returncode if exc.returncode > 0 else 1
+    except (OSError, ValueError) as exc:
+        print(f"[!] {exc}", file=sys.stderr)
+        return 1
+    print("验证完成!" if args.verify_only else f"Level {args.level} 完成!")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

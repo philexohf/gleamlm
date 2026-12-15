@@ -7,7 +7,7 @@
 
 不启动真实训练：注入「探针任务」probe，其脚本行为由环境变量 WEBUI_PROBE_MODE
 控制（ok=秒退成功 / fail=exit 3 / sleep=挂起 20s），在 HTTP 层走完整进程链路；
-tracker 数据库与日志目录重定向到 tmp_path，不污染 webui/logs/experiments.db。
+tracker 数据库与日志目录重定向到同盘临时目录，不污染 webui/logs/experiments.db。
 依赖 fastapi/httpx（serve extra），缺失时整模块跳过。
 """
 
@@ -16,6 +16,8 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -26,7 +28,10 @@ import webui.routers.training as T  # noqa: E402
 from webui.main import app  # noqa: E402
 
 # ── 探针任务与脚本 ────────────────────────────────────────────────────
-_PROBE_SCRIPT_REL = "webui/logs/_probe.py"
+# 每个 pytest 进程独占文件名，避免并发测试互相覆盖、删除探针和配置。
+_RUN_ID = uuid4().hex
+_PROBE_SCRIPT_REL = f"webui/logs/{_RUN_ID}_probe.py"
+_TEMPLATE = f"_ft_probe_tpl_{_RUN_ID}"
 _PROBE_SRC = """\
 import os, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
@@ -62,6 +67,7 @@ _MODEL_PT = "checkpoints/nano/sft/sft_best.pt"  # 推理加载样本（缺失则
 @pytest.fixture(scope="module", autouse=True)
 def probe_installed():
     """模块级一次：探针脚本落盘 + 注册 probe 任务；结束后清理。"""
+    os.makedirs(T.MY_CFG_DIR, exist_ok=True)
     script_abs = os.path.join(T.ROOT_DIR, _PROBE_SCRIPT_REL)
     with open(script_abs, "w", encoding="utf-8") as f:
         f.write(_PROBE_SRC)
@@ -99,6 +105,7 @@ def api(monkeypatch):
     logs = tempfile.mkdtemp(prefix="_ft_logs_", dir=base)
     monkeypatch.setattr(T, "LOGS_DIR", logs)
     monkeypatch.setattr(T, "DB_PATH", os.path.join(logs, "experiments.db"))
+    monkeypatch.setattr(T, "manager", T.TrainManager())
     from fastapi.testclient import TestClient
 
     with TestClient(app) as c:
@@ -208,18 +215,12 @@ def test_builtin_write_forbidden(api):
 
 
 def test_config_copy_save_roundtrip(api):
-    dest = "manual/my_configs/_ft_probe_nano.yaml"
-    # 预清理：本测试首步 copy 依赖 dest「不存在」。
-    # 若上一次运行被中断（Ctrl-C / 进程被杀 / 沙箱拦截），finally 不会执行，
-    # 遗留的 dest 会让首步误判重名返回 409，表现为与本改动无关的假失败。
-    # 只在 finally 里清理不够——必须在开始前也清一次，测试才是幂等的。
-    leftover = os.path.join(T.ROOT_DIR, dest)
-    if os.path.exists(leftover):
-        os.remove(leftover)
+    name = f"_ft_probe_nano_{_RUN_ID}.yaml"
+    dest = f"manual/my_configs/{name}"
     try:
         r = api.post(
             "/api/config/copy",
-            json={"source": "manual/configs/nano.yaml", "dest_name": "_ft_probe_nano.yaml"},
+            json={"source": "manual/configs/nano.yaml", "dest_name": name},
         )
         assert r.status_code == 200, r.text
         assert r.json()["path"] == dest and r.json()["writable"] is True
@@ -227,7 +228,7 @@ def test_config_copy_save_roundtrip(api):
         assert (
             api.post(
                 "/api/config/copy",
-                json={"source": "manual/configs/nano.yaml", "dest_name": "_ft_probe_nano.yaml"},
+                json={"source": "manual/configs/nano.yaml", "dest_name": name},
             ).status_code
             == 409
         )
@@ -244,7 +245,7 @@ def test_config_copy_save_roundtrip(api):
         assert r.status_code == 200, r.text
         assert "lr: 0.0005" in api.get("/api/config", params={"path": dest}).json()["content"]
     finally:
-        os.remove(os.path.join(T.ROOT_DIR, dest))
+        Path(T.ROOT_DIR, dest).unlink(missing_ok=True)
 
 
 # ── checkpoint 树 / 任务注册表 ───────────────────────────────────────
@@ -364,7 +365,7 @@ def test_train_defaults(api):
     assert body["fields"]["output_dir"]["path"] == "checkpoints/nano"
     # 自定义配置模板（变体=配置模板名）: manual/my_configs/ 副本可解析，回落链按
     # 模板 checkpoint_dir 计算（nano 副本改 checkpoint_dir 后路径整体跟随）
-    tpl_path = os.path.join(T.MY_CFG_DIR, "_ft_probe_tpl.yaml")
+    tpl_path = os.path.join(T.MY_CFG_DIR, f"{_TEMPLATE}.yaml")
     with open(os.path.join(T.CONFIG_DIR, "nano.yaml"), encoding="utf-8") as fh:
         tpl_src = fh.read().replace(
             "checkpoint_dir: checkpoints/nano", "checkpoint_dir: checkpoints/_ft_probe_ck"
@@ -372,9 +373,7 @@ def test_train_defaults(api):
     with open(tpl_path, "w", encoding="utf-8") as fh:
         fh.write(tpl_src)
     try:
-        body = api.get(
-            "/api/train/defaults", params={"task": "sft", "variant": "_ft_probe_tpl"}
-        ).json()
+        body = api.get("/api/train/defaults", params={"task": "sft", "variant": _TEMPLATE}).json()
         assert body["checkpoint_dir"] == "checkpoints/_ft_probe_ck"
         assert body["fields"]["save_dir"]["path"] == "checkpoints/_ft_probe_ck/sft"
         assert body["fields"]["model_path"]["path"].startswith("checkpoints/_ft_probe_ck/")
@@ -424,13 +423,13 @@ def test_train_start_validation(api):
 
 def test_train_start_custom_template_cmd(api):
     """变体=配置模板名：启动命令带 --variant + --config_dir（按副本所在目录）。"""
-    tpl_path = os.path.join(T.MY_CFG_DIR, "_ft_probe_tpl.yaml")
+    tpl_path = os.path.join(T.MY_CFG_DIR, f"{_TEMPLATE}.yaml")
     with open(os.path.join(T.CONFIG_DIR, "nano.yaml"), encoding="utf-8") as fh:
         src = fh.read()
     with open(tpl_path, "w", encoding="utf-8") as fh:
         fh.write(src)
     try:
-        cmd, _meta = T._build_command(T.TrainStartRequest(task="sft", variant="_ft_probe_tpl"))
+        cmd, _meta = T._build_command(T.TrainStartRequest(task="sft", variant=_TEMPLATE))
         assert cmd[-2:] == ["--config_dir", "manual/my_configs"] and "--variant" in cmd
         # 内置模板：--config_dir 指向 manual/configs（显式传，不靠脚本缺省）
         cmd, _meta = T._build_command(T.TrainStartRequest(task="sft", variant="nano"))
@@ -480,7 +479,7 @@ def test_train_lifecycle_ok(api, monkeypatch):
     assert r.status_code == 200, r.text
     run_id = r.json()["run_id"]
     assert run_id == "ft_ok"
-    assert "webui/logs/_probe.py" in r.json()["cmd"]
+    assert _PROBE_SCRIPT_REL in r.json()["cmd"]
 
     events = _sse(api, "GET", f"/api/train/stream?run_id={run_id}&seq=0")
     logs = [e for e in events if e["type"] == "log"]
@@ -501,7 +500,7 @@ def test_train_lifecycle_ok(api, monkeypatch):
     assert run["status"] == "finished" and run["note"] == "exit=0"
     assert run["config"]["task"] == "probe"
     assert run["config"]["yaml_summary"]["lr"]["type"] == "wsd"  # nano.yaml 注入
-    assert any(c.endswith("_probe.py") for c in run["config"]["cmd"])
+    assert _PROBE_SCRIPT_REL in run["config"]["cmd"]
 
     series = api.get("/api/train/metrics", params={"run_id": run_id}).json()["series"]
     # 1-2 步走旧格式正则回退; 3-4 步走哨兵行（含 val 与缺省字段）;
@@ -565,7 +564,7 @@ def test_train_orphan_adopt_and_stop(api):
     模拟"面板被强杀"：训练进程仍在跑（真 Python 子进程），DB 里留下带 pid
     的 running 条目; 新面板启动时 adopt 成接管 run → status 可查、stop 可杀。
     """
-    script_rel = "webui/logs/_ft_orphan.py"
+    script_rel = f"webui/logs/{_RUN_ID}_ft_orphan.py"
     script_abs = os.path.join(T.ROOT_DIR, script_rel)
     with open(script_abs, "w", encoding="utf-8") as f:
         f.write("import time\ntime.sleep(120)\n")
