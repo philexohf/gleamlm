@@ -17,6 +17,7 @@ from gleamlm.data.dpo_data import DPODataset, dpad_collate
 from gleamlm.models.model import GleamLMModel
 from gleamlm.tokenizer.tokenizer import BBPETokenizer
 from gleamlm.trainer.base_trainer import (
+    accumulation_window,
     create_scaler,
     evaluate_generations,
     optimizer_step,
@@ -325,15 +326,7 @@ def main() -> None:
                 policy_rej = compute_log_probs(r_logits.float(), rejected_ids, rejected_mask)
                 loss = dpo_loss(policy_cho, policy_rej, ref_cho, ref_rej, beta)
 
-            is_accum_step = (batch_idx + 1) % accumulate_grad == 0 or (batch_idx + 1) == len(
-                dataloader
-            )
-            # 残差批 (末尾不足 accumulate) 按实际批数除，避免归一化过头导致梯度偏小
-            denom = (
-                ((batch_idx % accumulate_grad) + 1)
-                if (batch_idx + 1) == len(dataloader)
-                else accumulate_grad
-            )
+            denom, is_accum_step = accumulation_window(batch_idx, len(dataloader), accumulate_grad)
             loss = loss / denom
             scaler.scale(loss).backward()
             # 本微批 token = 2 × batch × seq —— 一个微批含 chosen / rejected 两次前向

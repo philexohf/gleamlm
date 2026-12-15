@@ -73,6 +73,7 @@ from gleamlm.models.attention_variants import AliBiGQA, NoPEGQA, SlidingWindowGQ
 from gleamlm.models.model import GQA, MLP, GleamLMModel, MoE
 from gleamlm.tokenizer.tokenizer import BBPETokenizer
 from gleamlm.trainer.base_trainer import (
+    accumulation_window,
     build_optimizer_param_groups,
     ddp_cleanup,
     ddp_setup,
@@ -92,6 +93,48 @@ FFN_REGISTRY = {"mlp": MLP, "moe": MoE}
 
 
 # ddp_setup / ddp_cleanup / is_main_process 见 gleamlm/trainer/base_trainer.py。
+
+
+def _resume_position(ckpt: dict[str, Any], epoch_size: int, global_batch: int) -> tuple[int, int]:
+    """返回当前轮要跳过的批数和跨轮累计样本数。"""
+    if "epoch_consumed_samples" not in ckpt:
+        # 旧版 consumed_train_samples 仅累计单卡名义批量，不能用于定位。
+        # 按原数据、批量和并行规模从可靠的轮内 batch 重建。
+        batch = int(ckpt.get("batch", 0))
+        total = int(ckpt.get("epoch", 0)) * epoch_size + min(batch * global_batch, epoch_size)
+        return batch, total
+
+    offset = int(ckpt["epoch_consumed_samples"])
+    saved_size = int(ckpt["epoch_size"])
+    total = int(ckpt["consumed_train_samples"])
+    if offset == saved_size:
+        # 上轮最后一批可能不足整批，仍需跳过整轮。
+        return math.ceil(epoch_size / global_batch), total
+    if not 0 <= offset < epoch_size or offset % global_batch:
+        raise ValueError(
+            f"无法精确续训：轮内偏移 {offset} 与本轮样本数 {epoch_size}、"
+            f"全局微批大小 {global_batch} 不匹配，请检查数据、batch_size 和并行规模"
+        )
+    return offset // global_batch, total
+
+
+def _build_validation_loader(
+    args: argparse.Namespace, tokenizer: BBPETokenizer, max_seq_len: int
+) -> DataLoader | None:
+    """仅主进程顺序读取验证集，保证不同并行规模下抽查相同的样本。"""
+    if not args.val_data or not is_main_process():
+        return None
+    dataset = tokenize_and_group(args.val_data, tokenizer, max_seq_len)
+    loader = DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=True,
+        prefetch_factor=args.prefetch_factor if args.num_workers > 0 else None,
+    )
+    print(f"Val dataset: {len(dataset)} samples, {len(loader)} batches")
+    return loader
 
 
 def train(args, model_cfg: ModelConfig):
@@ -201,23 +244,8 @@ def train(args, model_cfg: ModelConfig):
         print(f"Dataset: {len(dataset)} samples, {len(loader)} batches/epoch")
 
     # 验证集（可选）
-    val_loader = None
+    val_loader = _build_validation_loader(args, tokenizer, model_cfg.max_seq_len)
     val_interval = args.eval_interval  # 验证间隔 = YAML eval_interval (默认 500)
-    if args.val_data:
-        val_dataset = tokenize_and_group(args.val_data, tokenizer, model_cfg.max_seq_len)
-        val_sampler = (
-            DistributedSampler(val_dataset, shuffle=False) if dist.is_initialized() else None
-        )
-        val_loader = DataLoader(
-            val_dataset,
-            batch_size=args.batch_size,
-            sampler=val_sampler,
-            num_workers=args.num_workers,
-            pin_memory=True,
-            prefetch_factor=args.prefetch_factor if args.num_workers > 0 else None,
-        )
-        if is_main_process():
-            print(f"Val dataset: {len(val_dataset)} samples, {len(val_loader)} batches")
 
     # TensorBoard（可选）
     writer = None
@@ -246,8 +274,9 @@ def train(args, model_cfg: ModelConfig):
     start_step = 0
     start_epoch = 0
     start_batch = 0
-    start_acc = 0
-    start_consumed = 0
+    consumed_train_samples = 0
+    epoch_size = len(sampler) * world_size  # 含 DistributedSampler 补齐的样本
+    global_batch = args.batch_size * world_size
     if args.resume and os.path.exists(args.resume):
         ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
         sd = ckpt.get("model_state_dict") or ckpt.get("model") or ckpt
@@ -260,27 +289,21 @@ def train(args, model_cfg: ModelConfig):
             scaler.load_state_dict(ckpt["scaler"])
         start_step = ckpt.get("step", 0)
         start_epoch = ckpt.get("epoch", 0)
-        start_batch = ckpt.get("batch", 0)
-        # 断点续训必须恢复累积边界: checkpoint 若保存于 accumulate 组中间，
-        # acc 归零会让恢复后的组边界与原始轨迹错位
-        start_acc = ckpt.get("acc", 0)
-        # 全局样本计数: 恢复时用它精确定位数据；
-        # 旧 checkpoint 无此字段时回退到 batch 序号
-        start_consumed = ckpt.get("consumed_train_samples", 0)
+        start_batch, consumed_train_samples = _resume_position(ckpt, epoch_size, global_batch)
+        if start_batch == len(loader) and start_batch > 0:
+            # 已完成的轮无需重新读完整个 DataLoader。
+            start_epoch += 1
+            start_batch = 0
         if is_main_process():
             print(f"Resumed from step {start_step} (epoch {start_epoch}, batch {start_batch})")
 
     # step 以 optimizer step 计 (micro-batch / accumulate)，与 sft/dpo 的 global_step 对齐
     total_steps = args.epochs * math.ceil(len(loader) / args.accumulate)
     step = start_step
-    acc_steps = start_acc
     # 监控累积器: 吞吐 / 显存 / 窗口 loss 均值 / 窗口 grad_norm max。
     # 口径与实现见 gleamlm/utils/meter.py —— 7 个训练脚本共用同一份,
     # 不再各自内联（此前各写一遍，口径只能靠人工对齐）。
     win = MetricWindow(device, local_rank)
-    # 全局已消费样本数: 每处理一个 micro-batch += batch_size；
-    # 断点续训按它定位（与 DP 规模解耦，对齐 nanotron consumed_train_samples）
-    consumed_train_samples = start_consumed
     best_val_loss = float("inf")
     raw_model.train()
 
@@ -302,21 +325,10 @@ def train(args, model_cfg: ModelConfig):
     for epoch in range(start_epoch, args.epochs):
         epoch_start = time.perf_counter()
         sampler.set_epoch(epoch)
-        # 断点续训的数据衔接: set_epoch + 确定性采样固定了每个 epoch 的
-        # shuffle 顺序（确定性），因此跳过已消费的 batch 即可精确续上，
-        # 避免恢复后该 epoch 数据从头重放一遍（数据重复消费会导致样本
-        # 被重复训练、混合比例偏移）。
-        batch_iter = enumerate(loader)
-        if epoch == start_epoch:
-            # 定位基准 = consumed_train_samples（全局样本数，与 DP 解耦）；
-            # 换算成该 rank 应跳过的 batch 序号 = 全局样本 / (batch_size × dp)
-            dp_size = dist.get_world_size() if dist.is_initialized() else 1
-            skip_batches = (consumed_train_samples // args.batch_size) // dp_size
-            # 旧 checkpoint 无 consumed 字段时回退到 batch 序号
-            if consumed_train_samples == 0 and start_batch > 0:
-                skip_batches = start_batch
-            if skip_batches > 0:
-                batch_iter = islice(batch_iter, skip_batches, None)
+        # 已保存的 step 均在 optimizer 更新之后，恢复时从一个新累积组开始。
+        skip = start_batch if epoch == start_epoch else 0
+        epoch_consumed = min(skip * global_batch, epoch_size)
+        batch_iter = islice(enumerate(loader), skip, None)
         for batch_idx, batch in batch_iter:
             win.start()
             x = batch["input_ids"].to(device)
@@ -342,7 +354,9 @@ def train(args, model_cfg: ModelConfig):
             # 梯度累积 + no_sync: no_sync 内跳过每个 micro-batch 的
             # all-reduce，最后一步才同步一次 → 通信量 ÷ accumulate；
             # epoch 末尾不足 accumulate 的残差批也强制触发 step，避免梯度悬置。
-            is_last_acc = (acc_steps + 1) % args.accumulate == 0 or batch_idx == len(loader) - 1
+            denom, is_last_acc = accumulation_window(
+                batch_idx - skip, len(loader) - skip, args.accumulate
+            )
             sync_ctx = (
                 model.no_sync() if (dist.is_initialized() and not is_last_acc) else nullcontext()
             )
@@ -370,23 +384,15 @@ def train(args, model_cfg: ModelConfig):
                     z = logits.float().logsumexp(dim=-1).pow(2).mean()
                     loss = loss + args.z_loss * z
 
-            # loss 除本周期实际 micro-batch 数 (梯度平均而非求和，与 sft/dpo 一致)；
-            # 残差批按实际批数除，避免归一化过头导致梯度偏小。
-            denom = (
-                ((acc_steps % args.accumulate) + 1)
-                if batch_idx == len(loader) - 1
-                else args.accumulate
-            )
-
             # AMP 协议: scale(loss).backward → unscale → clip → step → update；
             # clip 必须 unscale 后 (阈值作用于 ×scale 梯度会失准)；
             # 梯度 inf/nan 时 scaler 跳过 step 并减半 scale。
             scaler.scale(loss / denom).backward()
             win.add_loss(loss.item())
-            acc_steps += 1
-            consumed_train_samples += args.batch_size
-            # 本微批 token = batch × seq（满长，与 sft/sft_lora 同式）
-            win.stop(args.batch_size * model_cfg.max_seq_len)
+            local_samples = x.size(0)
+            epoch_consumed += local_samples * world_size
+            consumed_train_samples += local_samples * world_size
+            win.stop(local_samples * model_cfg.max_seq_len)
 
             if is_last_acc:
                 scaler.unscale_(optimizer)
@@ -470,7 +476,9 @@ def train(args, model_cfg: ModelConfig):
                         "step": step,
                         "epoch": epoch,
                         "batch": batch_idx + 1,
-                        "acc": acc_steps % args.accumulate,
+                        "acc": 0,
+                        "epoch_consumed_samples": epoch_consumed,
+                        "epoch_size": epoch_size,
                         "consumed_train_samples": consumed_train_samples,
                         "_config": _ckpt_model_config(model_cfg, tokenizer.get_vocab_size()),
                         "model_state_dict": raw_model.state_dict(),

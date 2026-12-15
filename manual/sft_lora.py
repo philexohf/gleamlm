@@ -25,6 +25,7 @@ from torch.utils.data import DataLoader, Dataset
 from gleamlm.models.model import GleamLMModel
 from gleamlm.tokenizer.tokenizer import BBPETokenizer
 from gleamlm.trainer.base_trainer import (
+    accumulation_window,
     create_scaler,
     evaluate_sft_loss,
     optimizer_step,
@@ -242,13 +243,7 @@ def train(args):
                 )
                 loss = loss + aux_loss * 0.01
 
-            is_accum = (batch_idx + 1) % args.accumulate_grad == 0 or (batch_idx + 1) == len(loader)
-            # 残差批 (末尾不足 accumulate) 按实际批数除, 避免归一化过头 (同 sft.py)
-            denom = (
-                ((batch_idx % args.accumulate_grad) + 1)
-                if (batch_idx + 1) == len(loader)
-                else args.accumulate_grad
-            )
+            denom, is_accum = accumulation_window(batch_idx, len(loader), args.accumulate_grad)
             loss = loss / denom
             scaler.scale(loss).backward()
             # 本微批 token = batch × seq（满长，与 pretrain 同式）

@@ -18,6 +18,7 @@ from gleamlm.data.sft_data import SFTDataset
 from gleamlm.models.model import GleamLMModel
 from gleamlm.tokenizer.tokenizer import BBPETokenizer
 from gleamlm.trainer.base_trainer import (
+    accumulation_window,
     create_scaler,
     evaluate_generations,
     evaluate_sft_loss,
@@ -351,14 +352,8 @@ def main():
                     ignore_index=-100,
                 )
 
-            is_accum_step = (batch_idx + 1) % accumulate_grad == 0 or (batch_idx + 1) == len(
-                train_loader
-            )
-            # 残差批 (末尾不足 accumulate) 按实际批数除，避免归一化过头导致梯度偏小
-            denom = (
-                ((batch_idx % accumulate_grad) + 1)
-                if (batch_idx + 1) == len(train_loader)
-                else accumulate_grad
+            denom, is_accum_step = accumulation_window(
+                batch_idx, len(train_loader), accumulate_grad
             )
             loss = loss / denom
             scaler.scale(loss).backward()

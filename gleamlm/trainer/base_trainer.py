@@ -35,6 +35,14 @@ from gleamlm.utils.torch_utils import safe_autocast
 
 logger = logging.getLogger(__name__)
 
+
+def accumulation_window(batch_idx: int, num_batches: int, accumulate: int) -> tuple[int, bool]:
+    """Return the micro-batch count and update flag for this epoch-local group."""
+    offset = batch_idx % accumulate
+    size = min(accumulate, num_batches - (batch_idx - offset))
+    return size, offset + 1 == size
+
+
 # Reproducibility
 
 
