@@ -1,4 +1,4 @@
-![](./assets/gleamlm-title2.png)
+![](./assets/gleamlm-title.png)
 
 # GleamLM —— 大语言模型全栈训练平台
 
@@ -135,7 +135,7 @@ print(tok.decode(tok.encode("你好, 世界", add_bos=True)))
 
 ---
 
-![](./assets/luna_night2.png)
+![](./assets/01.png)
 
 ## 快速开始
 
@@ -372,7 +372,7 @@ pytest tests/ -v
 
 ---
 
-![](./assets/露娜VS提丰.png)
+![](./assets/02.png)
 
 ## 训练数据
 
@@ -505,7 +505,7 @@ Nano 与 Lite 同为四源（含 [Chinese FineWeb Edu](https://huggingface.co/da
 
 ---
 
-![](./assets/luna_title2.png)
+![](./assets/03.png)
 
 ---
 
